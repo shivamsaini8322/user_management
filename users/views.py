@@ -389,7 +389,7 @@ class MeView(APIView):
         for item in raw or []:
             if not isinstance(item, dict):
                 continue
-            if str(item.get('contact_type', '')).lower() == 'email':
+            if 'email' in item or str(item.get('contact_type', '')).lower() == 'email':
                 raise APIError('You do not have permission to update: email.', status_code=403)
             if str(item.get('id', '')).isdecimal():
                 comm = request.user.communications.filter(pk=int(item['id']), is_active=True).first()

@@ -7,6 +7,7 @@ from django.dispatch import receiver
 from django.utils import timezone
 
 
+
 # ==========================================
 # BASE CLASS (abstract = no table of its own)
 # ==========================================
@@ -77,7 +78,6 @@ class LookupValue(models.Model):
                                     null=True, blank=True, related_name='lookupvalue_modified')
 
     class Meta:
-        ordering = ['category', 'name']
         constraints = [
             models.UniqueConstraint(Lower('name'), 'category', name='unique_lookup_name_per_category'),
         ]
@@ -128,54 +128,6 @@ class User(AbstractUser, AuditModel):
     def __str__(self):
         return self.email
 
-class UserCommunication(AuditModel):
-    """
-    User ka ek Email ya Phone entry. 'contact_type' batata hai kaunsa hai.
-    Har type (email/phone) ki sirf EK active primary ho sakti hai.
-    """
-    CONTACT_TYPES = [('email', 'Email'), ('phone', 'Phone')]
-
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='communications')
-    contact_type = models.CharField(max_length=10, choices=CONTACT_TYPES)
-    value = models.CharField(max_length=254)
-    is_primary = models.BooleanField(default=False)
-    label = models.CharField(max_length=30, blank=True, null=True)   # "Work", "Personal" (optional)
-
-    class Meta:
-        ordering = ['-is_primary', '-created_at']
-        constraints = [
-            models.UniqueConstraint(fields=['user', 'contact_type'],
-                                     condition=models.Q(is_primary=True, is_active=True),
-                                     name='unique_primary_contact_per_type'),
-            models.UniqueConstraint(fields=['contact_type', 'value'],
-                                     condition=models.Q(is_active=True),
-                                     name='unique_active_contact_value'),
-        ]
-
-    def __str__(self):
-        return f"{self.contact_type}: {self.value}"
-
-
-class UserAddress(AuditModel):
-    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='addresses')
-    label = models.CharField(max_length=30, blank=True, null=True)   # "Permanent", "Current", "Office"
-    address_line1 = models.CharField(max_length=200)
-    address_line2 = models.CharField(max_length=200, blank=True, null=True)
-    city = models.CharField(max_length=100)
-    state = models.CharField(max_length=100)
-    country = models.CharField(max_length=100)
-    zip_code = models.CharField(max_length=20)
-    is_primary = models.BooleanField(default=False)
-
-    class Meta:
-        ordering = ['-is_primary', '-created_at']
-        constraints = [
-            models.UniqueConstraint(fields=['user'], condition=models.Q(is_primary=True, is_active=True),
-                                     name='unique_primary_address_per_user'),
-        ]
-
-    def __str__(self):
-        return f"{self.label}: {self.city}"
 
 
 class Client(AuditModel):
@@ -186,10 +138,7 @@ class Client(AuditModel):
     contact_no = models.CharField(max_length=20, null=True, blank=True)
     email_id = models.EmailField(unique=True, null=True, blank=True)
 
-    # Restore tracking (defined here because Client supports restore)
-    restored_at = models.DateTimeField(null=True, blank=True)
-    restored_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='restored_clients')
-
+   
     class Meta:
         ordering = ['-id']
 
@@ -404,3 +353,138 @@ def release_on_user_delete(sender, instance, **kwargs):
         assigned_manager=None, modified_by=instance.deleted_by, modified_at=now)
     ProjectDeveloperAssignment.objects.filter(developer=instance, is_active=True).update(
         is_active=False, deleted_by=instance.deleted_by, deleted_at=now)
+
+
+
+class UserCommunication(AuditModel):
+    """
+    User ke multiple email aur phone records.
+    Ek user ka maximum ek primary email aur ek primary phone ho sakta hai.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='communications'
+    )
+
+    email = models.EmailField(
+        null=True,
+        blank=True
+    )
+
+    phone = models.CharField(
+        max_length=15,
+        null=True,
+        blank=True
+    )
+
+    label = models.CharField(
+        max_length=30,
+        null=True,
+        blank=True
+    )
+
+    is_primary = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'user_communication'
+        ordering = ['-is_primary', '-created_at']
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user'],
+                condition=models.Q(
+                    is_primary=True,
+                    email__isnull=False,
+                    is_active=True
+                ),
+                name='unique_primary_user_email'
+            ),
+            models.UniqueConstraint(
+                fields=['user'],
+                condition=models.Q(
+                    is_primary=True,
+                    phone__isnull=False,
+                    is_active=True
+                ),
+                name='unique_primary_user_phone'
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        email__isnull=False,
+                        phone__isnull=True
+                    ) |
+                    models.Q(
+                        email__isnull=True,
+                        phone__isnull=False
+                    )
+                ),
+                name='user_contact_email_or_phone'
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.user.username} - {self.email or self.phone}"
+
+
+class UserAddress(AuditModel):
+    """
+    User ke multiple addresses.
+    Ek user ka sirf ek active primary address ho sakta hai.
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name='addresses'
+    )
+
+    label = models.CharField(
+        max_length=30,
+        null=True,
+        blank=True
+    )
+
+    address_line_1 = models.CharField(max_length=255)
+
+    address_line_2 = models.CharField(
+        max_length=255,
+        null=True,
+        blank=True
+    )
+
+    city = models.CharField(max_length=100)
+
+    state = models.CharField(max_length=100)
+
+    country = models.CharField(max_length=100)
+
+    nationality = models.CharField(
+        max_length=100,
+        null=True,
+        blank=True
+    )
+
+    postal_code = models.CharField(max_length=20)
+
+    is_primary = models.BooleanField(default=False)
+
+    class Meta:
+        db_table = 'user_address'
+        ordering = ['-is_primary', '-created_at']
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=['user'],
+                condition=models.Q(
+                    is_primary=True,
+                    is_active=True
+                ),
+                name='unique_primary_address_per_user'
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.user.username} - {self.city} - {self.country}"

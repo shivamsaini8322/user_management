@@ -9,6 +9,7 @@ import json
 import os
 from django.db import transaction
 from django.utils import timezone
+from .utils import check_and_increment_otp_limit
 
 import re
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -26,6 +27,18 @@ def copy_data(data):
             new.setlist(key, list(values))
         return new
     return dict(data)
+def _plain(value):
+    if isinstance(value, QueryDict):
+        return value.dict()
+
+    if isinstance(value, dict):
+        return dict(value)
+
+    if isinstance(value, list):
+        return [_plain(item) for item in value]
+
+    return value
+
 
 def validate_password_complexity(value):
     if not re.search(r'[A-Z]', value):
@@ -38,10 +51,7 @@ def validate_password_complexity(value):
         raise DjangoValidationError(
             'Password must contain at least one special character (e.g. @, #, !).', code='password_no_special')
 
-# ==========================================
-# GENERIC TEXT VALIDATORS — sab jagah reuse hote hai jaha bhi free-text
-# field accept hota hai (User, Project, Task...). Isse har endpoint same
-# tarike se behave karta hai: kabhi crash nahi, hamesha ek clean message.
+
 # ==========================================
 NAME_ONLY_PATTERN = re.compile(r"^[A-Za-z][A-Za-z .'-]*$")
 GENERAL_TEXT_PATTERN = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9 _&.,'/()-]+$")
@@ -260,15 +270,77 @@ class LookupValueSerializer(SuggestFieldsMixin, serializers.ModelSerializer):
 
 MAX_PER_TYPE = 8
 CONTACT_TYPES = ('email', 'phone')
-COMM_KEYS = {'id', 'contact_type', 'value', 'is_primary', 'label', 'remove'}
-ADDR_KEYS = {'id', 'label', 'address_line1', 'address_line2', 'city', 'state', 'country',
-             'zip_code', 'is_primary', 'remove'}
-ADDR_REQUIRED = {'address_line1': 'Address line 1', 'city': 'City', 'state': 'State',
-                 'country': 'Country', 'zip_code': 'Zip code'}
+
+COMM_KEYS = {
+    'id', 'email', 'phone', 'is_primary',
+}
+
+ADDR_KEYS = {
+    'id', 'address', 'city', 'state', 'country',
+    'zipcode', 'is_primary', 
+}
+
+ADDR_REQUIRED = {
+    'address': 'Address',
+    'city': 'City',
+    'state': 'State',
+    'country': 'Country',
+    'zipcode': 'Zip code'
+}
 
 def _err(field, msg):
     raise serializers.ValidationError({field: [msg]})
 
+def normalize_communications(items):
+    """Email aur phone ko alag communication records mein convert karta hai."""
+    if not isinstance(items, list):
+        return items
+
+    out = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+
+        item = dict(item)
+        item.pop('label', None)
+
+        has_email = 'email' in item
+        has_phone = 'phone' in item
+
+        # Ek existing ID ko email aur phone dono par apply nahi kar sakte.
+        if has_email and has_phone and item.get('id'):
+            _err(
+                'communications',
+                'An existing contact ID can update only one email or phone.'
+            )
+
+        if has_email or has_phone:
+            common = {
+                key: value
+                for key, value in item.items()
+                if key not in ('email', 'phone', 'contact_type', 'value')
+            }
+
+            if has_email:
+                out.append({
+                    **common,
+                    'contact_type': 'email',
+                    'value': item['email'],
+                })
+
+            if has_phone:
+                out.append({
+                    **common,
+                    'contact_type': 'phone',
+                    'value': item['phone'],
+                })
+
+        else:
+            out.append(item)
+
+    return out
 
 def _item_id(item, field):
     raw = item.get('id')
@@ -288,252 +360,532 @@ def _flag(item, key, field):
 
 def _clean_value(ctype, value):
     value = str(value or '').strip()
+
     if ctype == 'email':
         value = value.lower()
+
         try:
             django_validate_email(value)
         except DjangoValidationError:
-            _err('communications', 'Enter a valid email address.')
-    elif not value.isdecimal() or len(value) != 10:
-        _err('communications', 'Phone number must be exactly 10 digits.')
+            _err(
+                'communications',
+                'Enter a valid email address.'
+            )
+
+    elif ctype == 'phone':
+        if not value.isdecimal() or len(value) != 10:
+            _err(
+                'communications',
+                'Phone number must be exactly 10 digits.'
+            )
+
     return value
 
 
 def clean_communications(items, user=None):
     if not isinstance(items, list):
         _err('communications', 'communications must be a list.')
-    rows, seen = [], set()
+
+    rows = []
+    seen = set()
+
     for item in items:
         if not isinstance(item, dict):
             _err('communications', 'Each contact must be an object.')
+
         extra = set(item) - COMM_KEYS
+
         if extra:
-            _err('communications', f"Unknown field: {', '.join(sorted(extra))}.")
+            _err(
+                'communications',
+                f"Unknown field: {', '.join(sorted(extra))}."
+            )
+
+        has_email = 'email' in item
+        has_phone = 'phone' in item
+
+        if has_email == has_phone:
+            _err(
+                'communications',
+                'Each contact must contain either email or phone, not both.'
+            )
+
+        ctype = 'email' if has_email else 'phone'
         cid = _item_id(item, 'communications')
-        remove = _flag(item, 'remove', 'communications')
-        primary = _flag(item, 'is_primary', 'communications')
+
         if cid:
-            existing = user.communications.filter(pk=cid, is_active=True).first() if user else None
+            existing = (
+                user.communications.filter(
+                    pk=cid,
+                    is_active=True
+                ).first() if user else None
+            )
+
             if not existing:
-                _err('communications', 'Contact not found for this user.')
-            ctype = existing.contact_type
-            if item.get('contact_type') and item['contact_type'] != ctype:
-                _err('communications', 'Contact type cannot be changed.')
+                _err(
+                    'communications',
+                    'Contact not found for this user.'
+                )
+
+            if ctype == 'email' and not existing.email:
+                _err(
+                    'communications',
+                    'This ID belongs to a phone contact.'
+                )
+
+            if ctype == 'phone' and not existing.phone:
+                _err(
+                    'communications',
+                    'This ID belongs to an email contact.'
+                )
+
+        value = _clean_value(ctype, item[ctype])
+
+        if (ctype, value) in seen:
+            _err(
+                'communications',
+                f'This {ctype} is repeated in the request.'
+            )
+
+        seen.add((ctype, value))
+
+        taken = UserCommunication.objects.filter(
+            is_active=True
+        )
+
+        if ctype == 'email':
+            taken = taken.filter(email__iexact=value)
+
+            other = User.objects.filter(
+                email__iexact=value
+            )
+
+            if user:
+                other = other.exclude(pk=user.pk)
+
+            if other.exists():
+                _err(
+                    'communications',
+                    'This email is already in use.'
+                )
+
         else:
-            ctype = item.get('contact_type')
-            if ctype not in CONTACT_TYPES:
-                _err('communications', 'contact_type must be email or phone.')
-            if remove:
-                _err('communications', 'Send the id of the contact you want to remove.')
-            if 'value' not in item:
-                _err('communications', 'Value is required for a new contact.')
-        if remove and primary:
-            _err('communications', 'A contact cannot be removed and made primary together.')
-        label = item.get('label')
-        if label is not None and len(str(label).strip()) > 30:
-            _err('communications', 'Label cannot be more than 30 characters.')
-        row = {'id': cid, 'contact_type': ctype, 'remove': remove, 'is_primary': primary,
-               'has_label': 'label' in item, 'label': (str(label).strip() or None) if label is not None else None}
-        if 'value' in item and not remove:
-            value = _clean_value(ctype, item['value'])
-            if (ctype, value) in seen:
-                _err('communications', f'This {ctype} is repeated in the request.')
-            seen.add((ctype, value))
-            taken = UserCommunication.objects.filter(contact_type=ctype, value__iexact=value, is_active=True)
-            if cid:
-                taken = taken.exclude(pk=cid)
-            if ctype == 'email':
-                other = User.objects.filter(email__iexact=value)
-                if user:
-                    other = other.exclude(pk=user.pk)
-                if other.exists():
-                    _err('communications', 'This email is already in use.')
-            if taken.exists():
-                _err('communications', 'This email is already in use.' if ctype == 'email'
-                     else 'This phone number is already in use.')
-            row['value'] = value
+            taken = taken.filter(phone=value)
+
+        if cid:
+            taken = taken.exclude(pk=cid)
+
+        if taken.exists():
+            message = (
+                'This email is already in use.'
+                if ctype == 'email'
+                else 'This phone number is already in use.'
+            )
+
+            _err('communications', message)
+
+        row = {
+            'id': cid,
+            ctype: value,
+        }
+
+        if 'is_primary' in item:
+            row['is_primary'] = _flag(
+                item,
+                'is_primary',
+                'communications'
+            )
+
         rows.append(row)
 
     for ctype in CONTACT_TYPES:
-        of_type = [r for r in rows if r['contact_type'] == ctype]
-        if sum(1 for r in of_type if r['is_primary'] and not r['remove']) > 1:
-            _err('communications', f'Only one primary {ctype} is allowed.')
-        current = user.communications.filter(contact_type=ctype, is_active=True).count() if user else 0
-        added = sum(1 for r in of_type if not r['id'] and not r['remove'])
-        removed = sum(1 for r in of_type if r['remove'])
-        if current + added - removed > MAX_PER_TYPE:
-            _err('communications', f'You can add at most {MAX_PER_TYPE} '
-                 f"{'emails' if ctype == 'email' else 'phone numbers'}.")
+        of_type = [
+            row for row in rows
+            if ctype in row
+        ]
+
+        if sum(
+            1 for row in of_type
+            if row.get('is_primary') is True
+        ) > 1:
+            _err(
+                'communications',
+                f'Only one primary {ctype} is allowed.'
+            )
+
+        current = (
+            user.communications.filter(
+                is_active=True,
+                **{f'{ctype}__isnull': False}
+            ).count() if user else 0
+        )
+
+        added = sum(
+            1 for row in of_type
+            if not row['id']
+        )
+
+        if current + added > MAX_PER_TYPE:
+            _err(
+                'communications',
+                f'You can add at most {MAX_PER_TYPE} '
+                f"{'emails' if ctype == 'email' else 'phone numbers'}."
+            )
+
     return rows
 
 
 def apply_communications(user, rows, actor):
-    now = timezone.now()
-    for row in [r for r in rows if not r['remove']]:
-        ctype = row['contact_type']
+    for row in rows:
+        ctype = 'email' if 'email' in row else 'phone'
+
         if row['id']:
-            comm = user.communications.get(pk=row['id'], is_active=True)
-            if 'value' in row:
-                comm.value = row['value']
-            if row['has_label']:
-                comm.label = row['label']
-            comm.modified_by = actor
+            contact = user.communications.get(
+                pk=row['id'],
+                is_active=True
+            )
         else:
-            comm = UserCommunication(user=user, contact_type=ctype, value=row['value'],
-                                     label=row['label'], created_by=actor)
-        if row['is_primary']:
-            others = user.communications.filter(contact_type=ctype, is_active=True, is_primary=True)
-            if comm.pk:
-                others = others.exclude(pk=comm.pk)
-            others.update(is_primary=False)
-            comm.is_primary = True
-        comm.save()
+            contact = UserCommunication(user=user)
 
-    for row in [r for r in rows if r['remove']]:
-        comm = user.communications.get(pk=row['id'], is_active=True)
-        if comm.is_primary:
-            _err('communications', 'A primary contact cannot be removed. Make another one primary first.')
-        comm.is_active = False
-        comm.deleted_at = now
-        comm.deleted_by = actor
-        comm.save()
+        setattr(contact, ctype, row[ctype])
 
+        if 'is_primary' in row:
+            if row['is_primary'] is True:
+                existing_primary = user.communications.filter(
+                    is_active=True,
+                    is_primary=True,
+                    **{f'{ctype}__isnull': False}
+                )
+
+                if contact.pk:
+                    existing_primary = existing_primary.exclude(
+                        pk=contact.pk
+                    )
+
+                existing_primary.update(is_primary=False)
+                contact.is_primary = True
+
+            else:
+                contact.is_primary = False
+
+        contact.save()
+
+    # Update legacy User email and phone fields.
     for ctype in CONTACT_TYPES:
-        active = user.communications.filter(contact_type=ctype, is_active=True)
-        if active.exists() and not active.filter(is_primary=True).exists():
-            first = active.order_by('id').first()
-            first.is_primary = True
-            first.save()
-        primary = active.filter(is_primary=True).first()
+        active = user.communications.filter(
+            is_active=True,
+            **{f'{ctype}__isnull': False}
+        )
+
+        primary = active.filter(
+            is_primary=True
+        ).first()
+
         if primary:
-            setattr(user, ctype, primary.value)
+            setattr(
+                user,
+                ctype,
+                getattr(primary, ctype)
+            )
+        else:
+            setattr(user, ctype, '')
+
     user.save(update_fields=['email', 'phone'])
-
-
-def _plain(func, *args, **kwargs):
-    """Purane validators ka error 'addresses' field ke andar dikhane ke liye."""
-    try:
-        return func(*args, **kwargs)
-    except serializers.ValidationError as exc:
-        detail = exc.detail
-        _err('addresses', str(detail[0] if isinstance(detail, list) else detail))
 
 
 def clean_addresses(items, user=None):
     if not isinstance(items, list):
         _err('addresses', 'addresses must be a list.')
+
     rows = []
+    seen_ids = set()
+
+    field_mapping = {
+        'address': 'address_line_1',
+        'city': 'city',
+        'state': 'state',
+        'country': 'country',
+        'zipcode': 'postal_code',
+    }
+
     for item in items:
         if not isinstance(item, dict):
             _err('addresses', 'Each address must be an object.')
-        extra = set(item) - ADDR_KEYS
-        if extra:
-            _err('addresses', f"Unknown field: {', '.join(sorted(extra))}.")
-        aid = _item_id(item, 'addresses')
-        remove = _flag(item, 'remove', 'addresses')
-        primary = _flag(item, 'is_primary', 'addresses')
-        if aid:
-            if not (user and user.addresses.filter(pk=aid, is_active=True).exists()):
-                _err('addresses', 'Address not found for this user.')
-        else:
-            if remove:
-                _err('addresses', 'Send the id of the address you want to remove.')
-            for key, label in ADDR_REQUIRED.items():
-                if not str(item.get(key) or '').strip():
-                    _err('addresses', f'{label} is required.')
-        if remove and primary:
-            _err('addresses', 'An address cannot be removed and made primary together.')
-        values = {}
-        for key in ('label', 'address_line1', 'address_line2', 'city', 'state', 'country', 'zip_code'):
-            if key not in item:
-                continue
-            raw = str(item[key] or '').strip()
-            if key in ADDR_REQUIRED and not raw:
-                _err('addresses', f'{ADDR_REQUIRED[key]} cannot be blank.')
-            if key == 'label' and len(raw) > 30:
-                _err('addresses', 'Label cannot be more than 30 characters.')
-            if key in ('address_line1', 'address_line2') and len(raw) > 200:
-                _err('addresses', 'Address line cannot be more than 200 characters.')
-            if key in ('city', 'state', 'country') and raw:
-                raw = _plain(validate_letters_only, raw, key.capitalize())
-            if key == 'zip_code' and raw:
-                raw = _plain(validate_digits_only, raw, 'Zip code', exact_len=6)
-            values[key] = raw or None
-        rows.append({'id': aid, 'remove': remove, 'is_primary': primary, 'values': values})
 
-    if sum(1 for r in rows if r['is_primary'] and not r['remove']) > 1:
-        _err('addresses', 'Only one primary address is allowed.')
-    current = user.addresses.filter(is_active=True).count() if user else 0
-    added = sum(1 for r in rows if not r['id'] and not r['remove'])
-    removed = sum(1 for r in rows if r['remove'])
-    if current + added - removed > MAX_PER_TYPE:
-        _err('addresses', f'You can add at most {MAX_PER_TYPE} addresses.')
+        extra = set(item) - ADDR_KEYS
+
+        if extra:
+            _err(
+                'addresses',
+                f"Unknown field: {', '.join(sorted(extra))}."
+            )
+
+        aid = _item_id(item, 'addresses')
+
+        if aid and aid in seen_ids:
+            _err('addresses', 'Duplicate address ID.')
+
+        if aid:
+            seen_ids.add(aid)
+
+            existing = (
+                user.addresses.filter(
+                    pk=aid,
+                    is_active=True
+                ).first() if user else None
+            )
+
+            if not existing:
+                _err(
+                    'addresses',
+                    'Address not found for this user.'
+                )
+
+        values = {}
+
+        for key, model_field in field_mapping.items():
+
+            if key not in item:
+                if not aid:
+                    _err(
+                        'addresses',
+                        f'{ADDR_REQUIRED[key]} is required.'
+                    )
+                continue
+
+            raw = str(item[key] or '').strip()
+
+            if key in ADDR_REQUIRED and not raw:
+                _err(
+                    'addresses',
+                    f'{ADDR_REQUIRED[key]} cannot be blank.'
+                )
+
+            if key in ('city', 'state', 'country') and raw:
+                raw = validate_letters_only(
+                    raw,
+                    key.capitalize()
+                )
+
+            if key == 'zipcode' and raw:
+                raw = validate_digits_only(
+                    raw,
+                    'Zip code',
+                    exact_len=6
+                )
+
+            if key == 'address' and len(raw) > 255:
+                _err(
+                    'addresses',
+                    'Address cannot be more than 255 characters.'
+                )
+
+            values[model_field] = raw or None
+
+        row = {
+            'id': aid,
+            'values': values,
+        }
+
+        if 'is_primary' in item:
+            row['is_primary'] = _flag(
+                item,
+                'is_primary',
+                'addresses'
+            )
+
+        rows.append(row)
+
+    # Only one primary address in a request.
+    if sum(
+        1 for row in rows
+        if row.get('is_primary') is True
+    ) > 1:
+        _err(
+            'addresses',
+            'Only one primary address is allowed.'
+        )
+
+    current = (
+        user.addresses.filter(is_active=True).count()
+        if user else 0
+    )
+
+    added = sum(
+        1 for row in rows
+        if not row['id']
+    )
+
+    if current + added > MAX_PER_TYPE:
+        _err(
+            'addresses',
+            f'You can add at most {MAX_PER_TYPE} addresses.'
+        )
+
     return rows
 
 
 def apply_addresses(user, rows, actor):
-    now = timezone.now()
-    for row in [r for r in rows if not r['remove']]:
+    for row in rows:
+
         if row['id']:
-            addr = user.addresses.get(pk=row['id'], is_active=True)
-            for key, value in row['values'].items():
-                setattr(addr, key, value)
-            addr.modified_by = actor
+            addr = user.addresses.get(
+                pk=row['id'],
+                is_active=True
+            )
         else:
-            addr = UserAddress(user=user, created_by=actor, **row['values'])
-        if row['is_primary']:
-            others = user.addresses.filter(is_active=True, is_primary=True)
+            addr = UserAddress(user=user)
+
+        for key, value in row['values'].items():
+            setattr(addr, key, value)
+
+        if row.get('is_primary') is True:
+            existing_primary = user.addresses.filter(
+                is_active=True,
+                is_primary=True
+            )
+
             if addr.pk:
-                others = others.exclude(pk=addr.pk)
-            others.update(is_primary=False)
+                existing_primary = existing_primary.exclude(
+                    pk=addr.pk
+                )
+
+            existing_primary.update(is_primary=False)
             addr.is_primary = True
+
+        elif row.get('is_primary') is False:
+            addr.is_primary = False
+
         addr.save()
 
-    for row in [r for r in rows if r['remove']]:
-        addr = user.addresses.get(pk=row['id'], is_active=True)
-        if addr.is_primary:
-            _err('addresses', 'A primary address cannot be removed. Make another one primary first.')
-        addr.is_active = False
-        addr.deleted_at = now
-        addr.deleted_by = actor
-        addr.save()
-
+    # If no primary remains, promote the first active address.
     active = user.addresses.filter(is_active=True)
-    if active.exists() and not active.filter(is_primary=True).exists():
+
+    if active.exists() and not active.filter(
+        is_primary=True
+    ).exists():
         first = active.order_by('id').first()
+
         first.is_primary = True
-        first.save()
+        first.save(update_fields=['is_primary'])
+
+
+
+
+
+
 
 class UserSerializer(SuggestFieldsMixin, serializers.ModelSerializer):
-    communications = serializers.ListField(child=serializers.DictField(), required=False, write_only=True)
-    addresses = serializers.ListField(child=serializers.DictField(), required=False, write_only=True)
+    communications = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        write_only=True
+    )
+
+    addresses = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        write_only=True
+    )
+
     profiles = DynamicProfileField(
         slug_field='name',
         queryset=Profile.objects.all(),
         required=False,
         allow_null=True
     )
+
     created_by = serializers.SerializerMethodField()
     modified_by = serializers.SerializerMethodField()
     deleted_by = serializers.SerializerMethodField()
     restored_by = serializers.SerializerMethodField()
 
-    remove_image = serializers.BooleanField(write_only=True, required=False)
+    remove_image = serializers.BooleanField(
+        write_only=True,
+        required=False
+    )
+
+    class Meta:
+        model = User
+
+        fields = [
+            'id', 'first_name', 'last_name', 'email', 'username',
+            'profiles', 'date_of_birth', 'gender', 'nationality',
+            'image', 'blood_group', 'phone', 'remove_image',
+            'emergency_contact_name', 'emergency_contact_number',
+            'emergency_contact_relationship', 'status', 'company_name',
+            'created_at', 'created_by', 'modified_at', 'modified_by',
+            'deleted_at', 'deleted_by', 'restored_at', 'restored_by',
+            'communications', 'addresses',
+        ]
+
+        read_only_fields = [
+            'id', 'created_at', 'modified_at',
+            'deleted_at', 'restored_at'
+        ]
+
+        extra_kwargs = {
+            'email': {
+                'required': True,
+                'allow_null': False,
+                'allow_blank': False,
+                'error_messages': {
+                    'required': 'Email is required.',
+                    'blank': 'Email is required.',
+                    'null': 'Email is required.',
+                    'invalid': 'Email is wrong. Enter a valid email address.',
+                }
+            },
+            'username': {
+                'required': False,
+                'allow_blank': True,
+            },
+            'first_name': {
+                'required': False,
+                'allow_blank': True,
+            },
+        }
+
+    # IMAGE
 
     def validate_image(self, value):
         return validate_profile_image(value) if value else value
 
+    # NESTED AUDIT USER OBJECT
+
+    def _audit_user_summary(self, user):
+        if not user:
+            return None
+
+        profile = getattr(user, 'profiles', None)
+
+        return {
+            'id': user.id,
+            'username': user.username,
+            'first_name': user.first_name,
+            'last_name': user.last_name,
+            'profile': {
+                'id': profile.id,
+                'role': profile.name,
+                'is_default': profile.is_default,
+            } if profile else None,
+        }
+
+    # AUDIT FIELDS
+
     def get_created_by(self, obj):
-        return _user_summary(obj.created_by)
+        return self._audit_user_summary(obj.created_by)
 
     def get_modified_by(self, obj):
-        return _user_summary(obj.modified_by)
+        return self._audit_user_summary(obj.modified_by)
 
     def get_deleted_by(self, obj):
-        return _user_summary(obj.deleted_by)
+        return self._audit_user_summary(obj.deleted_by)
 
     def get_restored_by(self, obj):
-        return _user_summary(obj.restored_by)
+        return self._audit_user_summary(obj.restored_by)
+
+    # FIELD VALIDATIONS
 
     def validate_first_name(self, value):
         return validate_letters_only(value, 'First name')
@@ -572,333 +924,579 @@ class UserSerializer(SuggestFieldsMixin, serializers.ModelSerializer):
         return validate_letters_only(value, 'Current country')
 
     def validate_permanent_zip_code(self, value):
-        return validate_digits_only(value, 'Permanent zip code', exact_len=6)   # India PIN = 6 digits
+        return validate_digits_only(
+            value, 'Permanent zip code', exact_len=6
+        )
 
     def validate_current_zip_code(self, value):
-        return validate_digits_only(value, 'Current zip code', exact_len=6)
+        return validate_digits_only(
+            value, 'Current zip code', exact_len=6
+        )
 
     def validate_phone(self, value):
-        return validate_digits_only(value, 'Phone number', exact_len=10)        # India mobile = 10 digits
+        return validate_digits_only(
+            value, 'Phone number', exact_len=10
+        )
 
     def validate_emergency_contact_number(self, value):
-        return validate_digits_only(value, 'Emergency contact number', exact_len=10)
- 
-    class Meta:
-        model = User
-        fields = [
-            'id', 'first_name', 'last_name', 'email', 'username', 'profiles',
-            'date_of_birth', 'gender', 'nationality', 'image', 'blood_group',
-            'phone', 'remove_image',
-            'emergency_contact_name', 'emergency_contact_number',
-            'emergency_contact_relationship', 'status','company_name',
-            'created_at', 'created_by', 'modified_at', 'modified_by',
-            'deleted_at', 'deleted_by', 'restored_at', 'restored_by', 'communications', 'addresses',
-        ]
-        read_only_fields = ['id', 'created_at', 'modified_at', 'deleted_at', 'restored_at']
-        # We will handle the required validation here instead of in the model.
-        extra_kwargs = {
-            'email': {
-                'required': True, 'allow_null': False, 'allow_blank': False,
-                'error_messages': {
-                'required': 'Email is required.',
-                'blank': 'Email is required.',
-                'null': 'Email is required.',
-                'invalid': 'Email is wrong. Enter a valid email address.',
-                }
-            },
-            'username': {
-                'required': False, 
-                'allow_blank': True,
-                 
-            },
-            'first_name': {
-                'required': False, 
-                'allow_blank': True,
-                 
-            },
-        }
+        return validate_digits_only(
+            value, 'Emergency contact number', exact_len=10
+        )
+
+    def validate_email(self, value):
+        value = value.strip().lower()
+
+        qs = User.objects.filter(email__iexact=value)
+
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+
+        if qs.exists():
+            raise serializers.ValidationError(
+                'A user with this email already exists.'
+            )
+
+        return value
+
+    # INPUT NORMALIZATION
+
+    def to_internal_value(self, data):
+        if not hasattr(data, 'keys'):
+            raise serializers.ValidationError({
+                'non_field_errors': ['Send a JSON object.']
+            })
+
+        data = copy_data(data)
+
+        for key in ('communications', 'addresses'):
+            raw = data.get(key)
+
+            if isinstance(raw, str):
+                try:
+                    data[key] = json.loads(raw)
+                except ValueError:
+                    raise serializers.ValidationError({
+                        key: [f'{key} must be valid JSON.']
+                    })
+
+        for key, value in list(data.items()):
+            if isinstance(value, str):
+                data[key] = value.strip()
+
+        for key in ('email', 'username'):
+            if isinstance(data.get(key), str):
+                data[key] = data[key].lower()
+
+        if isinstance(data.get('gender'), str):
+            gender_map = {
+                'male': 'Male',
+                'female': 'Female',
+                'other': 'Other',
+            }
+            data['gender'] = gender_map.get(
+                data['gender'].lower(), data['gender']
+            )
+
+        if isinstance(data.get('status'), str):
+            status_map = {
+                'active': 'Active',
+                'inactive': 'Inactive',
+            }
+            data['status'] = status_map.get(
+                data['status'].lower(), data['status']
+            )
+
+        if isinstance(data.get('blood_group'), str):
+            data['blood_group'] = data['blood_group'].upper()
+
+        for key in ('first_name', 'last_name'):
+            if isinstance(data.get(key), str):
+                data[key] = data[key].capitalize()
+
+        return super().to_internal_value(data)
+
+    # EXTRA DATA CLEANING
 
     def _clean_extras(self, attrs, base=()):
         if 'communications' in attrs or base:
             attrs['communications'] = clean_communications(
-                list(base) + list(attrs.get('communications', [])), self.instance)
+                list(base) + list(attrs.get('communications', [])),
+                self.instance
+            )
+
         if 'addresses' in attrs:
-            attrs['addresses'] = clean_addresses(attrs['addresses'], self.instance)
+            attrs['addresses'] = clean_addresses(
+                attrs['addresses'],
+                self.instance
+            )
+
         return attrs
+
+    # VALIDATION
+
+    def validate(self, attrs):
+        if self.instance:
+            profile = attrs.get(
+                'profiles', self.instance.profiles
+            )
+
+            company = attrs.get(
+                'company_name', self.instance.company_name
+            )
+
+            if (
+                profile
+                and profile.name.lower() == 'client'
+                and not (company or '').strip()
+            ):
+                raise serializers.ValidationError({
+                    'company_name':
+                        'Company name is required for a Client.'
+                })
+
+            # Email and phone changes through communications only.
+            for field in ('email', 'phone'):
+                if field in attrs:
+                    current = getattr(self.instance, field) or ''
+
+                    if str(attrs[field] or '').lower() != current.lower():
+                        raise serializers.ValidationError({
+                            field:
+                                'Use communications to change the primary email or phone.'
+                        })
+
+                    attrs.pop(field)
+
+            attrs = self._clean_extras(attrs)
+
+        return attrs
+
+    # UPDATE
 
     @transaction.atomic
     def update(self, instance, validated_data):
         comms = validated_data.pop('communications', None)
         addrs = validated_data.pop('addresses', None)
-        remove_image = validated_data.pop('remove_image', False)
-        actor = validated_data.get('modified_by')
+
+        remove_image = validated_data.pop(
+            'remove_image', False
+        )
+
+        request = self.context.get('request')
+
+        actor = (
+            request.user
+            if request and request.user.is_authenticated
+            else None
+        )
+
         old_image = instance.image if instance.image else None
         new_image = validated_data.get('image')
+
         if remove_image and new_image:
-            raise serializers.ValidationError({'image': ['Send either a new image or remove_image, not both.']})
+            raise serializers.ValidationError({
+                'image': [
+                    'Send either a new image or remove_image, not both.'
+                ]
+            })
+
         if remove_image:
             validated_data['image'] = None
+
         user = super().update(instance, validated_data)
+
         if old_image and (remove_image or new_image):
             old_image.delete(save=False)
+
         if comms is not None:
             apply_communications(user, comms, actor)
+
         if addrs is not None:
             apply_addresses(user, addrs, actor)
+
         return user
 
-  
-  
-   
-    def validate(self, attrs):
-        if self.instance:
-            profile = attrs.get('profiles', self.instance.profiles)
-            company = attrs.get('company_name', self.instance.company_name)
-            if profile and profile.name.lower() == 'client' and not (company or '').strip():
-                raise serializers.ValidationError({'company_name': 'Company name is required for a Client.'})
-            for field in ('email', 'phone'):
-                if field in attrs:
-                    current = getattr(self.instance, field) or ''
-                    if str(attrs[field] or '').lower() != current.lower():
-                        raise serializers.ValidationError(
-                            {field: 'Use communications to change the primary email or phone.'})
-                    attrs.pop(field)
-            attrs = self._clean_extras(attrs)
-        return attrs
-        
-    def validate_email(self, value):       #Duplicate email check
-        value = value.strip()
-        qs = User.objects.filter(email__iexact=value)
-        if self.instance:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError("A user with this email already exists.")
-        return value
+    # OUTPUT
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
+
         profile = instance.profiles
-        ret['profiles'] = {"id": profile.id, "name": profile.name} if profile else None
-        for field in ('deleted_at', 'deleted_by', 'restored_at', 'restored_by', 'modified_by'):
+
+        ret['profiles'] = {
+            'id': profile.id,
+            'role': profile.name,
+            'is_active': instance.is_active,
+            'is_default': profile.is_default,
+        } if profile else None
+
+        for field in (
+            'deleted_at',
+            'deleted_by',
+            'restored_at',
+            'restored_by',
+            'modified_by',
+        ):
             if ret.get(field) is None:
                 ret.pop(field, None)
+
         if not instance.modified_by:
-            ret.pop('modified_at', None)      # not modified yet, so do not show it
+            ret.pop('modified_at', None)
+
+        # Active email and phone records
+
+        active_contacts = instance.communications.filter(
+            is_active=True
+        ).order_by('-is_primary', 'id')
 
         ret['communications'] = [
-            {'id': c.id, 'contact_type': c.contact_type, 'value': c.value,
-             'is_primary': c.is_primary, 'label': c.label}
-            for c in instance.communications.filter(is_active=True).order_by('contact_type', '-is_primary', 'id')]
+            {
+                'id': contact.id,
+                'email': contact.email,
+                'phone': contact.phone,
+                'is_primary': contact.is_primary,
+            }
+            for contact in active_contacts
+        ]
+
+        # Active addresses
+
         ret['addresses'] = [
-            {'id': a.id, 'label': a.label, 'address_line1': a.address_line1, 'address_line2': a.address_line2,
-             'city': a.city, 'state': a.state, 'country': a.country, 'zip_code': a.zip_code,
-             'is_primary': a.is_primary}
-            for a in instance.addresses.filter(is_active=True).order_by('-is_primary', 'id')]
+            {
+                'id': address.id,
+                'address_line_1': address.address_line_1,
+                'address_line_2': address.address_line_2,
+                'city': address.city,
+                'state': address.state,
+                'country': address.country,
+                'nationality': address.nationality,
+                'postal_code': address.postal_code,
+                'is_primary': address.is_primary,
+            }
+            for address in instance.addresses.filter(
+                is_active=True
+            ).order_by('-is_primary', 'id')
+        ]
+
         return ret
 
-    def to_internal_value(self, data):
-        if not hasattr(data, 'keys'):
-            raise serializers.ValidationError(
-                {'non_field_errors': ['Send a JSON object, for example {"email": "user@example.com"}.']})
-        # 1. We create a copy of the request data so that we can modify it without affecting the original data
-        data = copy_data(data)
-        for key in ('communications', 'addresses'):
-            raw = data.get(key)
-            if isinstance(raw, str):
-                try:
-                    data[key] = json.loads(raw)
-                except ValueError:
-                    raise serializers.ValidationError({key: [f'{key} must be valid JSON.']})
-        # 2. Remove unnecessary spaces from the beginning and end of string fields using .strip()
-        for key in data:
-            if isinstance(data[key], str):
-                data[key] = data[key].strip()
-
-        # 3. Always convert the email and username to lowercase
-        if 'email' in data and isinstance(data['email'], str):
-            data['email'] = data['email'].lower()
-        if 'username' in data and isinstance(data['username'], str):
-            data['username'] = data['username'].lower()
-
-        # 4. Handle gender case-insensitively ('male', 'MALE' → 'Male').
-        if 'gender' in data and isinstance(data['gender'], str):
-            g = data['gender'].lower()
-            gender_map = {'male': 'Male', 'female': 'Female', 'other': 'Other'}
-            if g in gender_map:
-                data['gender'] = gender_map[g]
-
-        # 5. Handle the status case-insensitively ('active', 'ACTIVE' → 'Active')
-        if 'status' in data and isinstance(data['status'], str):
-            s = data['status'].lower()
-            status_map = {'active': 'Active', 'inactive': 'Inactive'}
-            if s in status_map:
-                data['status'] = status_map[s]
-
-        # 6. Blood Group ('o+', 'ab+' -> 'O+', 'AB+')
-        if 'blood_group' in data and isinstance(data['blood_group'], str):
-            data['blood_group'] = data['blood_group'].upper()
 
 
-        # 8. Capitalize the first letter of the first name and last name.
-        if 'first_name' in data and isinstance(data['first_name'], str):
-            data['first_name'] = data['first_name'].capitalize()
-        if 'last_name' in data and isinstance(data['last_name'], str):
-            data['last_name'] = data['last_name'].capitalize()
 
-        return super().to_internal_value(data)
 
 
 class UserCreateSerializer(UserSerializer):
+
     profiles = DynamicProfileField(
         slug_field='name',
         queryset=Profile.objects.all(),
         required=True,
         allow_null=False,
-        error_messages={'required': 'Profile is required.',
-                'null': 'Profile is required.',
-                'blank': 'Profile is required.'}
+        error_messages={
+            'required': 'Profile is required.',
+            'null': 'Profile is required.',
+            'blank': 'Profile is required.',
+        }
     )
+
     password = serializers.CharField(
         write_only=True,
-        required=False,        # No need to send request password
+        required=False,
         allow_blank=True,
     )
 
     class Meta(UserSerializer.Meta):
         fields = UserSerializer.Meta.fields + ['password']
 
+    # --------------------------------
+    # PASSWORD VALIDATION
+    # --------------------------------
+
     def validate_password(self, value):
         if not value:
-            return value   # blank chhoda to create() khud default password bana dega
-        validate_password(value)
-        validate_password_complexity(value)
-        return value
-
-    def validate(self, attrs):                        
-        email = attrs.get('email', '')
-        username = attrs.get('username') or email
-        if User.objects.filter(username__iexact=username).exists():
-            field = 'username' if attrs.get('username') else 'email'
-            raise serializers.ValidationError(
-                {field: "A user with this username already exists."}
-            )
-        profile = attrs.get('profiles')
-        if profile and profile.name.lower() == 'client' and not (attrs.get('company_name') or '').strip():
-            raise serializers.ValidationError({'company_name': 'Company name is required for a Client.'})
-        comms = attrs.get('communications', [])
-        base = []
-        for ctype in CONTACT_TYPES:
-            value = str(attrs.get(ctype) or '').strip().lower()
-            # jo value list mein pehle se hai, use dobara mat jodo
-            already = any(c.get('contact_type') == ctype
-                          and str(c.get('value', '')).strip().lower() == value for c in comms)
-            if value and not already:
-                base.append({'contact_type': ctype, 'value': value})
-        attrs = self._clean_extras(attrs, base)
-        return attrs
-
-    def validate_username(self, value):
-        if not value:
             return value
-        qs = User.objects.filter(username__iexact=value)
-        if self.instance:
-            qs = qs.exclude(pk=self.instance.pk)
-        if qs.exists():
-            raise serializers.ValidationError("A user with this username already exists.")
+
+        from django.contrib.auth.password_validation import (
+            validate_password as django_validate_password
+        )
+
+        django_validate_password(value)
+        validate_password_complexity(value)
+
         return value
+
+    # --------------------------------
+    # INPUT NORMALIZATION
+    # --------------------------------
 
     def to_internal_value(self, data):
-        # Upar email/phone na bheja ho to communications mein se utha lo
-        if hasattr(data, 'keys'):
-            data = copy_data(data)
-            comms = data.get('communications')
-            if isinstance(comms, str):
-                try:
-                    comms = json.loads(comms)
-                except ValueError:
-                    comms = None    # galat JSON ka error parent serializer dega
-            if isinstance(comms, list):
-                for ctype in CONTACT_TYPES:
-                    if data.get(ctype):
-                        continue
-                    items = [c for c in comms if isinstance(c, dict)
-                             and c.get('contact_type') == ctype and c.get('value')]
-                    if items:
-                        # jispar is_primary true hai wo, warna list ka pehla
-                        chosen = next((c for c in items if c.get('is_primary') is True), items[0])
-                        data[ctype] = str(chosen['value']).strip()
+
+        if not hasattr(data, 'keys'):
+            return super().to_internal_value(data)
+
+        data = copy_data(data)
+
+        comms = data.get('communications')
+
+        if isinstance(comms, str):
+            try:
+                comms = json.loads(comms)
+                data['communications'] = comms
+            except ValueError:
+                # Parent serializer will return JSON validation error.
+                pass
+
+        if isinstance(comms, list):
+
+            # Find primary email from communications.
+            email_items = [
+                item for item in comms
+                if isinstance(item, dict)
+                and item.get('email')
+            ]
+
+            if not data.get('email') and email_items:
+                primary_email = next(
+                    (
+                        item for item in email_items
+                        if item.get('is_primary') is True
+                    ),
+                    email_items[0]
+                )
+
+                data['email'] = str(
+                    primary_email['email']
+                ).strip().lower()
+
+            # Find primary phone from communications.
+            phone_items = [
+                item for item in comms
+                if isinstance(item, dict)
+                and item.get('phone')
+            ]
+
+            if not data.get('phone') and phone_items:
+                primary_phone = next(
+                    (
+                        item for item in phone_items
+                        if item.get('is_primary') is True
+                    ),
+                    phone_items[0]
+                )
+
+                data['phone'] = str(
+                    primary_phone['phone']
+                ).strip()
+
         return super().to_internal_value(data)
+
+    # --------------------------------
+    # CREATE VALIDATION
+    # --------------------------------
+
+    def validate(self, attrs):
+
+        email = (attrs.get('email') or '').strip().lower()
+        phone = (attrs.get('phone') or '').strip()
+
+        if not email:
+            raise serializers.ValidationError({
+                'email': 'Email is required.'
+            })
+
+        # Default username is email.
+        username = (
+            attrs.get('username') or email
+        ).strip().lower()
+
+        # Username duplicate check.
+        if User.objects.filter(
+            username__iexact=username
+        ).exists():
+
+            field = (
+                'username'
+                if attrs.get('username')
+                else 'email'
+            )
+
+            raise serializers.ValidationError({
+                field: 'A user with this username already exists.'
+            })
+
+        # Client profile validation.
+        profile = attrs.get('profiles')
+
+        if (
+            profile
+            and profile.name.lower() == 'client'
+            and not (attrs.get('company_name') or '').strip()
+        ):
+            raise serializers.ValidationError({
+                'company_name':
+                    'Company name is required for a Client.'
+            })
+
+        # --------------------------------
+        # COMMUNICATIONS CLEANING
+        # --------------------------------
+
+        comms = attrs.get('communications', [])
+        base = []
+
+        # Add top-level email if not already present.
+        if email:
+            email_exists = any(
+                str(item.get('email') or '').strip().lower() == email
+                for item in comms
+                if isinstance(item, dict)
+            )
+
+            if not email_exists:
+                base.append({
+                    'email': email,
+                    'is_primary': True,
+                })
+
+        # Add top-level phone if not already present.
+        if phone:
+            phone_exists = any(
+                str(item.get('phone') or '').strip() == phone
+                for item in comms
+                if isinstance(item, dict)
+            )
+
+            if not phone_exists:
+                base.append({
+                    'phone': phone,
+                    'is_primary': True,
+                })
+
+        attrs = self._clean_extras(
+            attrs,
+            base=base
+        )
+
+        return attrs
+
+    # --------------------------------
+    # USERNAME VALIDATION
+    # --------------------------------
+
+    def validate_username(self, value):
+
+        if not value:
+            return value
+
+        value = value.strip().lower()
+
+        qs = User.objects.filter(
+            username__iexact=value
+        )
+
+        if qs.exists():
+            raise serializers.ValidationError(
+                'A user with this username already exists.'
+            )
+
+        return value
+
+    # --------------------------------
+    # CREATE USER
+    # --------------------------------
 
     @transaction.atomic
     def create(self, validated_data):
-        comms = validated_data.pop('communications', [])
-        addrs = validated_data.pop('addresses', [])
+
+        comms = validated_data.pop(
+            'communications', []
+        )
+
+        addrs = validated_data.pop(
+            'addresses', []
+        )
+
         validated_data.pop('remove_image', None)
-        actor = validated_data.get('created_by')
-        email = validated_data.get('email', '')
-        prefix = email.split('@')[0] if '@' in email else email
-        password = validated_data.pop('password', None) or f"{prefix}@123"
+
+        request = self.context.get('request')
+
+        actor = (
+            request.user
+            if request and request.user.is_authenticated
+            else None
+        )
+
+        email = (
+            validated_data.get('email') or ''
+        ).strip().lower()
+
+        # Username fallback.
         if not validated_data.get('username'):
             validated_data['username'] = email
-        user = User.objects.create_user(password=password, **validated_data)
-        apply_communications(user, comms, actor)
-        apply_addresses(user, addrs, actor)
+
+        # Default password.
+        password = validated_data.pop(
+            'password', None
+        )
+
+        if not password:
+            prefix = (
+                email.split('@')[0]
+                if '@' in email
+                else email
+            )
+            password = f'{prefix}@123'
+
+        # Create user.
+        user = User.objects.create_user(
+            password=password,
+            **validated_data
+        )
+
+        # Create communication records.
+        apply_communications(
+            user,
+            comms,
+            actor
+        )
+
+        # Create address records.
+        apply_addresses(
+            user,
+            addrs,
+            actor
+        )
+
         return user
 
 
-
-class LoginSerializer(serializers.Serializer):
-    email = serializers.EmailField(error_messages={
-        'required': 'Email is missing.',
-        'blank': 'Email is missing.',
-        'null': 'Email is missing.',
-        'invalid': 'Email is wrong. Enter a valid email address.',
-    })
-    password = serializers.CharField(write_only=True, error_messages={
-        'required': 'Password is missing.',
-        'blank': 'Password is missing.',
-        'null': 'Password is missing.',
-    })
-
-
-# ==========================================
-# OTP RATE LIMIT HELPERS
-# ==========================================
-def check_otp_limit(email):
-    cache_key = f"otp_request_count:{email}"
-    attempts = cache.get(cache_key, 0)
-    if attempts >= 3:
-        raise serializers.ValidationError(
-            "You have exceeded the maximum number of OTP requests. Please try again after 12 hours."
-        )
-
-def record_otp_attempt(email):
-    cache_key = f"otp_request_count:{email}"
-    TWELVE_HOURS = 12 * 60 * 60  # 43200 seconds (12 hours)
-    attempts = cache.get(cache_key, 0)
-    if attempts == 0:
-        cache.set(cache_key, 1, timeout=TWELVE_HOURS)
-    else:
-        try:
-            cache.incr(cache_key)
-        except ValueError:
-            cache.set(cache_key, attempts + 1, timeout=TWELVE_HOURS)
 
 
 # ==========================================
 # OTP & AUTH SERIALIZERS
 # ==========================================
+class LoginSerializer(serializers.Serializer):
+    email = serializers.EmailField(required=True)
+    password = serializers.CharField(
+        required=True,
+        write_only=True,
+        trim_whitespace=False
+    )
+
+    def validate_email(self, value):
+        return value.strip().lower()
+
 class SendOTPSerializer(serializers.Serializer):
     email = serializers.EmailField()
 
     def validate_email(self, value):
         email = value.lower().strip()
-        check_otp_limit(email)  # <-- If it happens more than three times, it will be stopped here.
+        check_and_increment_otp_limit(email)
         return email
 
-    def record_attempt(self):
-        email = self.validated_data['email'].lower().strip()
-        record_otp_attempt(email)  # <-- attempt count +1 karega
+    # def record_attempt(self):
+    #     email = self.validated_data['email'].lower().strip()
+    #     record_otp_attempt(email)  # <-- attempt count +1 karega
 
 
 class VerifyOTPSerializer(serializers.Serializer):
@@ -911,12 +1509,12 @@ class ForgotPasswordSerializer(serializers.Serializer):
 
     def validate_email(self, value):
         email = value.lower().strip()
-        check_otp_limit(email)  # <-- The same three-attempt limit will also be applied to the forgot password process.
+        check_and_increment_otp_limit(email)
         return email
 
-    def record_attempt(self):
-        email = self.validated_data['email'].lower().strip()
-        record_otp_attempt(email)  # <-- attempt would be count +1
+    # def record_attempt(self):
+    #     email = self.validated_data['email'].lower().strip()
+    #     record_otp_attempt(email)  # <-- attempt would be count +1
 
 
 class ResetPasswordSerializer(serializers.Serializer):
