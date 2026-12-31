@@ -23,6 +23,17 @@ from .access import visible_projects, visible_tasks, can_see_inactive, visible_u
 from rest_framework.exceptions import (NotFound, PermissionDenied, AuthenticationFailed, Throttled,ValidationError as DRFValidationError)
 from .exceptions import APIError
 from drf_spectacular.utils import extend_schema
+from django.contrib.auth.models import Permission
+from rest_framework import generics
+from rest_framework.permissions import IsAuthenticated
+from .models import Priority
+from .serializers import PrioritySerializer
+from rest_framework import generics
+from rest_framework.permissions import IsAuthenticated
+
+from .models import Issue
+from .serializers import IssueSerializer
+from .permissions import IsQATester
 
 def fetch_active(model, pk, label, restore_hint=None):
     obj = model.objects.filter(pk=pk).first()
@@ -509,7 +520,6 @@ class ProfileListCreateView(APIView):
                                   is_default=role_of(request.user) == 'Super Admin')
         return Response(ProfileSerializer(profile).data, status=status.HTTP_201_CREATED)
 
-
 class ProfileDetailView(APIView):
     """
     GET    /api/profiles/<id>/ -> Single profile
@@ -521,12 +531,21 @@ class ProfileDetailView(APIView):
 
     def get_object(self, pk):
         if pk < 1:
-            raise APIError(f'Profile id {pk} is not valid. IDs start from 1.',
-                           status_code=404, hint='Use GET /api/profiles/ to see valid ids.')
+            raise APIError(
+                f'Profile id {pk} is not valid. IDs start from 1.',
+                status_code=404,
+                hint='Use GET /api/profiles/ to see valid ids.'
+            )
+
         obj = Profile.objects.filter(pk=pk).first()
+
         if obj is None:
-            raise APIError(f'Profile with id {pk} is not available. It was never created, or it was permanently deleted.',
-                           status_code=404, hint='Use GET /api/profiles/ to see valid ids.')
+            raise APIError(
+                f'Profile with id {pk} is not available. It was never created, or it was permanently deleted.',
+                status_code=404,
+                hint='Use GET /api/profiles/ to see valid ids.'
+            )
+
         return obj
 
     def get(self, request, pk):
@@ -535,15 +554,30 @@ class ProfileDetailView(APIView):
 
     def patch(self, request, pk):
         profile = self.get_object(pk)
-        if not profile:
-            raise APIError('Profile not found.', status_code=404)
+
         if profile.is_default:
             reason = profile_block_reason(request.user, profile)
+
             if reason:
-                raise APIError(reason, status_code=403)
-        serializer = ProfileSerializer(profile, data=request.data, partial=True)
+                is_permissions_only = (
+                    set(request.data.keys()) == {'permissions'}
+                )
+
+                if not (
+                    request.user.is_superuser
+                    and is_permissions_only
+                ):
+                    raise APIError(reason, status_code=403)
+
+        serializer = ProfileSerializer(
+            profile,
+            data=request.data,
+            partial=True
+        )
+
         serializer.is_valid(raise_exception=True)
         serializer.save(modified_by=request.user)
+
         return Response(serializer.data)
 
     def put(self, request, pk):
@@ -551,12 +585,19 @@ class ProfileDetailView(APIView):
 
     def delete(self, request, pk):
         profile = self.get_object(pk)
-        # Har profile par rule check karo, sirf default par nahi
+
         reason = profile_block_reason(request.user, profile)
+
         if reason:
             raise APIError(reason, status_code=403)
+
         profile.delete()
-        return Response({'message': 'Profile deleted. Users using it now have no profile.'}, status=status.HTTP_200_OK)
+
+        return Response(
+            {'message': 'Profile deleted. Users using it now have no profile.'},
+            status=status.HTTP_200_OK
+        )
+
 # ==========================================
 # CLIENT VIEWS (APIView)
 # ==========================================
@@ -2550,3 +2591,205 @@ class BulkDeleteView(APIView):
             'deleted_ids': deleted,
             'errors': errors,
         })
+
+
+class MetaDataAPI(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        name = request.query_params.get('name')
+
+        sections = {
+            'user': Profile.objects.all(),
+            'project_type': LookupValue.objects.filter(
+                category='project_type'
+            ),
+            'project': LookupValue.objects.filter(
+                category='project_status'
+            ),
+            'task': LookupValue.objects.filter(
+                category='task_status'
+            ),
+        }
+
+        if not name:
+            names = list(sections.keys())
+        else:
+            names = [
+                item.strip().lower()
+                for item in name.split(',')
+            ]
+
+        invalid = [
+            item for item in names
+            if item not in sections
+        ]
+
+        if invalid:
+            return Response(
+                {
+                    'success': False,
+                    'message': 'Invalid metadata name.',
+                    'invalid_names': invalid,
+                    'available_names': list(sections.keys())
+                },
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        data = {}
+
+        for item in names:
+            if item == 'user':
+                data[item] = list(
+                    sections[item].values(
+                        'id', 'name', 'is_default'
+                    )
+                )
+            else:
+                data[item] = list(
+                    sections[item].values(
+                        'id', 'category', 'name', 'is_default'
+                    )
+                )
+
+        return Response(
+            {
+                'success': True,
+                'data': data
+            },
+            status=status.HTTP_200_OK
+        )
+
+class AllPermissionsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        permissions = Permission.objects.filter(
+            content_type__app_label='users'
+        ).select_related(
+            'content_type'
+        ).order_by(
+            'content_type__model', 'codename'
+        )
+
+        data = {}
+
+        for permission in permissions:
+            model_name = permission.content_type.model
+
+            if model_name not in data:
+                data[model_name] = []
+
+            data[model_name].append({
+                'id': permission.id,
+                'label': permission.name,
+                'codename': permission.codename
+            })
+
+        return Response({
+            'success': True,
+            'data': data
+        }, status=status.HTTP_200_OK)
+
+
+class PriorityListCreateView(generics.ListCreateAPIView):
+
+    queryset = Priority.objects.all().order_by('id')
+
+    serializer_class = PrioritySerializer
+
+    permission_classes = [IsAuthenticated]
+
+
+class PriorityDetailView(generics.RetrieveUpdateDestroyAPIView):
+
+    queryset = Priority.objects.all()
+
+    serializer_class = PrioritySerializer
+
+    permission_classes = [IsAuthenticated]
+
+
+
+class IssueListCreateView(generics.ListCreateAPIView):
+
+    serializer_class = IssueSerializer
+
+    permission_classes = [
+        IsAuthenticated,
+        IsQATester
+    ]
+
+    def get_queryset(self):
+
+        queryset = Issue.objects.select_related(
+            'project',
+            'task',
+            'subtask',
+            'priority',
+            'created_by'
+        ).all()
+
+        # Issue ID filter
+        issue_id = self.request.query_params.get('id')
+        if issue_id:
+            queryset = queryset.filter(id=issue_id)
+
+        # Status filter
+        status_value = self.request.query_params.get('status')
+        if status_value:
+            queryset = queryset.filter(status=status_value)
+
+        # Priority filter (ID or Name)
+        priority_value = self.request.query_params.get('priority')
+        if priority_value:
+            if priority_value.isdigit():
+                queryset = queryset.filter(priority_id=priority_value)
+            else:
+                queryset = queryset.filter(
+                    priority__name__icontains=priority_value
+                )
+
+        # Project filter (ID or Name)
+        project_value = self.request.query_params.get('project')
+        if project_value:
+            if project_value.isdigit():
+                queryset = queryset.filter(project_id=project_value)
+            else:
+                queryset = queryset.filter(
+                    project__title__icontains=project_value
+                )
+
+        # Task filter
+        task_id = self.request.query_params.get('task')
+        if task_id:
+            queryset = queryset.filter(task_id=task_id)
+
+        # Subtask filter
+        subtask_id = self.request.query_params.get('subtask')
+        if subtask_id:
+            queryset = queryset.filter(subtask_id=subtask_id)
+
+        # Search filter
+        search = self.request.query_params.get('search')
+        if search:
+            from django.db.models import Q
+
+            queryset = queryset.filter(
+                Q(title__icontains=search) |
+                Q(description__icontains=search)
+            )
+
+        return queryset
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+
+class IssueDetailView(generics.RetrieveUpdateDestroyAPIView):
+
+    queryset = Issue.objects.all()
+
+    serializer_class = IssueSerializer
+
+    permission_classes = [IsAuthenticated, IsQATester]

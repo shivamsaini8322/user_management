@@ -17,6 +17,8 @@ import difflib
 from .permissions import role_of
 from django.http import QueryDict
 from .access import visible_tl_assignments
+from .models import Priority
+from .models import Issue
 
 
 def copy_data(data):
@@ -593,6 +595,7 @@ def apply_communications(user, rows, actor):
     user.save(update_fields=['email', 'phone'])
 
 
+
 def clean_addresses(items, user=None):
     if not isinstance(items, list):
         _err('addresses', 'addresses must be a list.')
@@ -601,18 +604,25 @@ def clean_addresses(items, user=None):
     seen_ids = set()
 
     field_mapping = {
+        'label': 'label',
         'address': 'address_line_1',
+        'address_line_1': 'address_line_1',
+        'address_line_2': 'address_line_2',
         'city': 'city',
         'state': 'state',
         'country': 'country',
+        'nationality': 'nationality',
         'zipcode': 'postal_code',
+        'postal_code': 'postal_code',
     }
+
+    allowed_keys = set(field_mapping.keys()) | {'id', 'is_primary'}
 
     for item in items:
         if not isinstance(item, dict):
             _err('addresses', 'Each address must be an object.')
 
-        extra = set(item) - ADDR_KEYS
+        extra = set(item.keys()) - allowed_keys
 
         if extra:
             _err(
@@ -636,45 +646,30 @@ def clean_addresses(items, user=None):
             )
 
             if not existing:
-                _err(
-                    'addresses',
-                    'Address not found for this user.'
-                )
+                _err('addresses', 'Address not found for this user.')
 
         values = {}
 
         for key, model_field in field_mapping.items():
-
             if key not in item:
-                if not aid:
-                    _err(
-                        'addresses',
-                        f'{ADDR_REQUIRED[key]} is required.'
-                    )
+                if not aid and key == 'address_line_1':
+                    _err('addresses', 'Address line 1 is required.')
                 continue
 
             raw = str(item[key] or '').strip()
 
-            if key in ADDR_REQUIRED and not raw:
-                _err(
-                    'addresses',
-                    f'{ADDR_REQUIRED[key]} cannot be blank.'
-                )
+            if key in ('address', 'address_line_1') and not raw:
+                _err('addresses', 'Address line 1 cannot be blank.')
 
             if key in ('city', 'state', 'country') and raw:
-                raw = validate_letters_only(
-                    raw,
-                    key.capitalize()
-                )
+                raw = validate_letters_only(raw, key.capitalize())
 
-            if key == 'zipcode' and raw:
+            if key in ('zipcode', 'postal_code') and raw:
                 raw = validate_digits_only(
-                    raw,
-                    'Zip code',
-                    exact_len=6
+                    raw, 'Zip code', exact_len=6
                 )
 
-            if key == 'address' and len(raw) > 255:
+            if key in ('address', 'address_line_1') and len(raw) > 255:
                 _err(
                     'addresses',
                     'Address cannot be more than 255 characters.'
@@ -689,32 +684,23 @@ def clean_addresses(items, user=None):
 
         if 'is_primary' in item:
             row['is_primary'] = _flag(
-                item,
-                'is_primary',
-                'addresses'
+                item, 'is_primary', 'addresses'
             )
 
         rows.append(row)
 
-    # Only one primary address in a request.
     if sum(
         1 for row in rows
         if row.get('is_primary') is True
     ) > 1:
-        _err(
-            'addresses',
-            'Only one primary address is allowed.'
-        )
+        _err('addresses', 'Only one primary address is allowed.')
 
     current = (
         user.addresses.filter(is_active=True).count()
         if user else 0
     )
 
-    added = sum(
-        1 for row in rows
-        if not row['id']
-    )
+    added = sum(1 for row in rows if not row['id'])
 
     if current + added > MAX_PER_TYPE:
         _err(
@@ -723,6 +709,7 @@ def clean_addresses(items, user=None):
         )
 
     return rows
+
 
 
 def apply_addresses(user, rows, actor):
@@ -2303,3 +2290,52 @@ class SubTaskSerializer(SuggestFieldsMixin, serializers.ModelSerializer):
         if not instance.modified_by:
             ret.pop('modified_at', None)
         return ret
+
+
+class PrioritySerializer(serializers.ModelSerializer):
+
+    class Meta:
+        model = Priority
+        fields = [
+            'id',
+            'name',
+            'is_default'
+        ]
+
+class IssueSerializer(serializers.ModelSerializer):
+
+    project = serializers.CharField(
+        source='project.title',
+        read_only=True
+    )
+
+    priority = serializers.CharField(
+        source='priority.name',
+        read_only=True
+    )
+
+    class Meta:
+        model = Issue
+
+        fields = [
+            'id',
+            'title',
+            'description',
+            'status',
+            'priority',
+            'project',
+            'task',
+            'subtask',
+            'reserved_at',
+            'created_by',
+            'created_at',
+            'updated_at'
+        ]
+
+        read_only_fields = [
+            'id',
+            'reserved_at',
+            'created_by',
+            'created_at',
+            'updated_at'
+        ]

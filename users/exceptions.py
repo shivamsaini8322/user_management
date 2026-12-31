@@ -1,3 +1,4 @@
+
 import logging
 
 from django.conf import settings
@@ -11,12 +12,11 @@ logger = logging.getLogger(__name__)
 
 class APIError(exceptions.APIException):
     """Use in views: raise APIError('Project is already active', status_code=400)"""
+
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = 'The request could not be completed.'
     default_code = 'api_error'
 
-    # `hint` is still accepted so old calls like APIError(..., hint='...') do not break,
-    # but it is ignored and never sent in the response.
     def __init__(self, message=None, status_code=None, hint=None):
         super().__init__(message)
         if status_code:
@@ -32,45 +32,89 @@ def _text(detail):
 def custom_exception_handler(exc, context):
     view = context.get('view')
     request = context.get('request')
+
     view_name = view.__class__.__name__ if view else ''
     method = request.method if request else ''
 
     response = exception_handler(exc, context)
 
-    # ---- Not handled by DRF: database error or code bug ----
+    # Database errors and unhandled exceptions
     if response is None:
+
         if isinstance(exc, IntegrityError):
-            return Response({
-                'success': False, 'status_code': 409,
+            logger.exception(
+                'Database IntegrityError in %s (%s)',
+                view_name,
+                method
+            )
+
+            body = {
+                'success': False,
+                'status_code': 409,
                 'message': 'This data conflicts with an existing record.',
-            }, status=status.HTTP_409_CONFLICT)
-        logger.error('Unhandled error in %s', view_name, exc_info=exc)
+            }
+
+            # Actual database error only in local DEBUG mode
+            if settings.DEBUG:
+                body['debug'] = str(exc)
+
+            return Response(
+                body,
+                status=status.HTTP_409_CONFLICT
+            )
+
+        logger.error(
+            'Unhandled error in %s',
+            view_name,
+            exc_info=exc
+        )
+
         body = {
-            'success': False, 'status_code': 500,
+            'success': False,
+            'status_code': 500,
             'message': 'Something went wrong on the server.',
         }
+
         if settings.DEBUG:
-            body['debug'] = f'{type(exc).__name__}: {exc}'   # only visible locally
-        return Response(body, status=500)
+            body['debug'] = f'{type(exc).__name__}: {exc}'
+
+        return Response(body, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
     code = response.status_code
     original = response.data
-    body = {'success': False, 'status_code': code}
+
+    body = {
+        'success': False,
+        'status_code': code
+    }
 
     if isinstance(exc, exceptions.ParseError):
-        body['message'] = 'The request body could not be read. Send valid JSON.'
+        body['message'] = (
+            'The request body could not be read. Send valid JSON.'
+        )
 
     elif isinstance(exc, exceptions.ValidationError):
-        errors = original if isinstance(original, dict) else {'non_field_errors': original}
+        errors = (
+            original
+            if isinstance(original, dict)
+            else {'non_field_errors': original}
+        )
         body['message'] = 'Validation failed.'
         body['errors'] = errors
 
     elif code == 401:
-        err_code = original.get('code') if isinstance(original, dict) else None
+        err_code = (
+            original.get('code')
+            if isinstance(original, dict)
+            else None
+        )
+
         if isinstance(exc, exceptions.NotAuthenticated):
             body['message'] = 'Authentication required.'
         elif err_code == 'token_not_valid':
-            body['message'] = 'Your access token is invalid or has expired.'
+            body['message'] = (
+                'Your access token is invalid or has expired.'
+            )
         else:
             body['message'] = _text(original)
 
@@ -88,10 +132,13 @@ def custom_exception_handler(exc, context):
 
     elif code == 429:
         wait = getattr(exc, 'wait', None)
-        body['message'] = (f'Too many requests. Try again after {int(wait)} seconds.'
-                           if wait else 'Too many requests. Try again later.')
+        body['message'] = (
+            f'Too many requests. Try again after {int(wait)} seconds.'
+            if wait
+            else 'Too many requests. Try again later.'
+        )
 
-    else:                      # APIError (already active, invalid OTP, etc.)
+    else:
         body['message'] = _text(original)
 
     response.data = body

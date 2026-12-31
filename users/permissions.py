@@ -1,4 +1,5 @@
 from rest_framework.permissions import BasePermission, SAFE_METHODS
+from rest_framework.permissions import BasePermission
 
 NO_PERMISSION = "You don't have permission to perform this action."
 CLIENT_ROLE = 'Client'
@@ -61,3 +62,27 @@ class ProjectWritePermission(RoleWritePermission):
         if role_of(request.user) == 'Manager' and request.method in ('POST', 'DELETE'):
             return False
         return True
+
+class IsQATester(BasePermission):
+
+    message = "Only QA Tester, Admin or Super Admin can access issues."
+
+    def has_permission(self, request, view):
+
+        user = request.user
+
+        if not user or not user.is_authenticated:
+            return False
+
+        profile = getattr(user, 'profiles', None)
+
+        if not profile:
+            return False
+
+        role = profile.name.strip().lower()
+
+        return role in [
+            'qa tester',
+            'admin',
+            'super admin'
+        ]

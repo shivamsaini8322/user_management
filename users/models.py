@@ -5,6 +5,9 @@ from django.db.models.functions import Lower
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.utils import timezone
+from django.conf import settings
+from django.contrib.auth.models import Permission
+
 
 
 
@@ -42,48 +45,155 @@ class AuditModel(models.Model):
 
 class Profile(models.Model):
     """Hard delete only, so it does not inherit AuditModel."""
-    name = models.CharField(max_length=50, unique=True, null=True, blank=True)  # e.g. Admin, Developer, HR, Manager
-    is_default = models.BooleanField(default=False)   # True = system profile, cannot be updated or deleted
+
+    name = models.CharField(max_length=50, unique=True, null=True, blank=True)
+    is_default = models.BooleanField(default=False)
+
+    permissions = models.ManyToManyField(
+        Permission,
+        blank=True,
+        related_name='profiles'
+    )
+
+    permissions_configured = models.BooleanField(default=False)
 
     created_at = models.DateTimeField(auto_now_add=True)
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
-                                   null=True, blank=True, related_name='profile_created')
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='profile_created'
+    )
     modified_at = models.DateTimeField(auto_now=True, null=True, blank=True)
-    modified_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
-                                    null=True, blank=True, related_name='profile_modified')
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='profile_modified'
+    )
 
     def __str__(self):
         return self.name or ""
 
+
+
 class LookupValue(models.Model):
-    """
-    Admin-managed values for dropdowns: project type, project status, task status.
-    Hard delete only, so it does not inherit AuditModel.
-    """
+
     CATEGORY_CHOICES = [
         ('project_type', 'Project Type'),
         ('project_status', 'Project Status'),
         ('task_status', 'Task Status'),
     ]
 
-    category = models.CharField(max_length=30, choices=CATEGORY_CHOICES)
-    name = models.CharField(max_length=100) 
-    is_default = models.BooleanField(default=False)   # True = system value, cannot be updated or deleted
+    category = models.CharField(
+        max_length=30,
+        choices=CATEGORY_CHOICES
+    )
+
+    name = models.CharField(max_length=100)
+
+    is_default = models.BooleanField(default=False)
 
     created_at = models.DateTimeField(auto_now_add=True)
-    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
-                                   null=True, blank=True, related_name='lookupvalue_created')
-    modified_at = models.DateTimeField(auto_now=True, null=True, blank=True)
-    modified_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
-                                    null=True, blank=True, related_name='lookupvalue_modified')
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='lookupvalue_created'
+    )
+
+    modified_at = models.DateTimeField(
+        auto_now=True,
+        null=True,
+        blank=True
+    )
+
+    modified_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='lookupvalue_modified'
+    )
 
     class Meta:
         constraints = [
-            models.UniqueConstraint(Lower('name'), 'category', name='unique_lookup_name_per_category'),
+            models.UniqueConstraint(
+                Lower('name'),
+                'category',
+                name='unique_lookup_name_per_category'
+            )
         ]
 
     def __str__(self):
         return self.name
+
+
+# class MetaDataAPI(APIView):
+#     permission_classes = [IsAuthenticated]
+
+#     def get(self, request):
+#         name = request.query_params.get('name')
+
+#         sections = {
+#             'user': Profile.objects.all(),
+#             'project_type': LookupValue.objects.filter(
+#                 category='project_type'
+#             ),
+#             'project': LookupValue.objects.filter(
+#                 category='project_status'
+#             ),
+#             'task': LookupValue.objects.filter(
+#                 category='task_status'
+#             ),
+#         }
+
+#         if not name:
+#             names = list(sections.keys())
+#         else:
+#             names = [
+#                 item.strip().lower()
+#                 for item in name.split(',')
+#             ]
+
+#         invalid = [
+#             item for item in names
+#             if item not in sections
+#         ]
+
+#         if invalid:
+#             return Response({
+#                 'success': False,
+#                 'message': 'Invalid metadata name.',
+#                 'invalid_names': invalid,
+#                 'available_names': list(sections.keys())
+#             }, status=status.HTTP_400_BAD_REQUEST)
+
+#         data = {}
+
+#         for item in names:
+#             if item == 'user':
+#                 data[item] = list(
+#                     sections[item].values(
+#                         'id', 'name', 'is_default'
+#                     )
+#                 )
+#             else:
+#                 data[item] = list(
+#                     sections[item].values(
+#                         'id', 'category', 'name', 'is_default'
+#                     )
+#                 )
+
+#         return Response({
+#             'success': True,
+#             'data': data
+#         }, status=status.HTTP_200_OK)
+
 
 # AbstractUser must come first so that its own is_active field is used
 class User(AbstractUser, AuditModel):
@@ -129,7 +239,6 @@ class User(AbstractUser, AuditModel):
         return self.email
 
 
-
 class Client(AuditModel):
     first_name = models.CharField(max_length=100, null=True, blank=True)
     last_name = models.CharField(max_length=100, null=True, blank=True)
@@ -138,38 +247,99 @@ class Client(AuditModel):
     contact_no = models.CharField(max_length=20, null=True, blank=True)
     email_id = models.EmailField(unique=True, null=True, blank=True)
 
-   
-    class Meta:
-        ordering = ['-id']
+    restored_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='client_restored'
+    )
+
+    restored_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
 
     def __str__(self):
-        return f"{self.first_name} {self.last_name} ({self.email_id})"
+        return self.first_name or "Client"
+
 
 
 class Project(AuditModel):
-   
-    title = models.CharField(max_length=200, null=True, blank=True)
-    type = models.ForeignKey(LookupValue, on_delete=models.PROTECT, null=True, blank=True,
-                             related_name='projects_by_type', limit_choices_to={'category': 'project_type'})   # e.g. Web App, Mobile App, AI
-    date_of_completion = models.DateField(null=True, blank=True)
-    status = models.ForeignKey(LookupValue, on_delete=models.PROTECT, null=True, blank=True,
-                               related_name='projects_by_status', limit_choices_to={'category': 'project_status'})
-    description = models.TextField(null=True, blank=True)
 
-    # Relations (client and manager)
-    client = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True,
-                               related_name='client_projects', limit_choices_to={'profiles__name': 'Client'})
-    assigned_manager = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='managed_projects')
-    # Restore tracking (defined here because Project supports restore)
-    restored_at = models.DateTimeField(null=True, blank=True)
-    restored_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='restored_projects')
+    title = models.CharField(
+        max_length=200,
+        null=True,
+        blank=True
+    )
+
+    type = models.ForeignKey(
+        LookupValue,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='projects_by_type',
+        limit_choices_to={'category': 'project_type'}
+    )
+
+    date_of_completion = models.DateField(
+        null=True,
+        blank=True
+    )
+
+    status = models.ForeignKey(
+        LookupValue,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name='projects_by_status',
+        limit_choices_to={'category': 'project_status'}
+    )
+
+    description = models.TextField(
+        null=True,
+        blank=True
+    )
+
+    client = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='client_projects',
+        limit_choices_to={'profiles__name': 'Client'}
+    )
+
+    assigned_manager = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='managed_projects'
+    )
+
+    restored_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='%(class)s_restored'
+    )
+
+    restored_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
 
     class Meta:
         ordering = ['-id']
 
     def __str__(self):
-        client_name = self.client.first_name if self.client else "No Client"
+        client_name = (
+            self.client.first_name if self.client else "No Client"
+        )
         return f"{self.title} ({client_name})"
+
 
 
 class ProjectAttachment(models.Model):
@@ -488,3 +658,99 @@ class UserAddress(AuditModel):
 
     def __str__(self):
         return f"{self.user.username} - {self.city} - {self.country}"
+
+
+class Priority(models.Model):
+
+    name = models.CharField(
+        max_length=50,
+        unique=True
+    )
+
+    is_default = models.BooleanField(
+        default=False
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    def __str__(self):
+        return self.name
+
+class Issue(models.Model):
+
+    STATUS_CHOICES = [
+        ('open', 'Open'),
+        ('inprogram', 'In Progress'),
+        ('reserve', 'Reserve'),
+    ]
+
+    title = models.CharField(
+        max_length=255,
+        unique=True
+    )
+
+    description = models.TextField()
+
+    status = models.CharField(
+        max_length=20,
+        choices=STATUS_CHOICES,
+        default='open'
+    )
+
+    priority = models.ForeignKey(
+        Priority,
+        on_delete=models.PROTECT,
+        related_name='issues'
+    )
+
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.CASCADE,
+        related_name='issues'
+    )
+
+    task = models.ForeignKey(
+        ProjectTask,
+        on_delete=models.CASCADE,
+        related_name='issues'
+    )
+    subtask = models.ForeignKey(
+        SubTask,
+        on_delete=models.CASCADE,
+        related_name='issues'
+    )
+
+    reserved_at = models.DateTimeField(
+        null=True,
+        blank=True
+    )
+
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name='created_issues'
+    )
+
+    created_at = models.DateTimeField(
+        auto_now_add=True
+    )
+
+    updated_at = models.DateTimeField(
+        auto_now=True
+    )
+
+    def save(self, *args, **kwargs):
+
+        if self.status == 'reserve':
+            if not self.reserved_at:
+                self.reserved_at = timezone.now()
+        else:
+            self.reserved_at = None
+
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return self.title
